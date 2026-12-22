@@ -61,13 +61,145 @@ static const uint8_t WhisperTxMarker[] = { 0x76, 0x11 };
 
 void ChatPacketProcessor::ProcessPacket(const uint8_t* payload, int payloadLen, int /*dstPort*/, bool isIncoming) {
     if (payloadLen < 10) return;
-    ProcessChatPackets(payload, payloadLen);
+
     if (isIncoming) {
+        ProcessServerEncryptTable(payload, payloadLen);
+        ProcessChatPackets(payload, payloadLen, true);
         ProcessWhisperTxPacket(payload, payloadLen);
+    } else {
+        ProcessChatPackets(payload, payloadLen, false);
+        ProcessClientChatSend(payload, payloadLen);
     }
 }
 
-void ChatPacketProcessor::ProcessChatPackets(const uint8_t* payload, int len) {
+void ChatPacketProcessor::ProcessServerEncryptTable(const uint8_t* payload, int len) {
+    if (len < 4) return;
+    const uint16_t type = static_cast<uint16_t>(payload[2]) | (static_cast<uint16_t>(payload[3]) << 8);
+
+    if (type == 0x1120) {
+        // SG_RESULT_CONNECT: wResult(0=成功) at 6, strMapName[64] at 22, abEncryptTable[93] at 86
+        if (len >= 86 + ENC_TABLE_SIZE) {
+            const uint16_t result = static_cast<uint16_t>(payload[6]) | (static_cast<uint16_t>(payload[7]) << 8);
+            if (result == 0) {
+                std::memcpy(encTable_[0], payload + 86, ENC_TABLE_SIZE);
+                encTableValid_[0] = true;
+                encTableCurrent_ = 0;
+            }
+        }
+        return;
+    }
+
+    if (type == 0x129b) {
+        // 直接届く場合: wNewTable at 6, abEncryptTable[93] at 8
+        if (len >= 8 + ENC_TABLE_SIZE) {
+            const uint16_t newTable = static_cast<uint16_t>(payload[6]) | (static_cast<uint16_t>(payload[7]) << 8);
+            if (newTable <= 1) {
+                std::memcpy(encTable_[newTable], payload + 8, ENC_TABLE_SIZE);
+                encTableValid_[newTable] = true;
+                encTableCurrent_ = newTable;
+            }
+        }
+        return;
+    }
+
+    if (type == 0x1128) {
+        // 0x1128 コンテナ内の SG_UPDATE_PACKET_ENCRYT_CODE (0x129b) を探す
+        for (int i = 2; i + 6 + ENC_TABLE_SIZE <= len; ++i) {
+            if (payload[i] != 0x9b || payload[i + 1] != 0x12) continue;
+            const int innerLen = static_cast<int>(payload[i - 2]) | (static_cast<int>(payload[i - 1]) << 8);
+            if (innerLen < 6 + 2 + ENC_TABLE_SIZE - 2 || innerLen > 110) continue;
+            if (i - 2 + innerLen > len) continue;
+            const uint16_t newTable = static_cast<uint16_t>(payload[i + 4]) | (static_cast<uint16_t>(payload[i + 5]) << 8);
+            if (newTable > 1) continue;
+            std::memcpy(encTable_[newTable], payload + i + 6, ENC_TABLE_SIZE);
+            encTableValid_[newTable] = true;
+            encTableCurrent_ = newTable;
+            return;
+        }
+    }
+}
+
+void ChatPacketProcessor::ProcessClientChatSend(const uint8_t* payload, int len) {
+    if (len < 27) return;
+    if (payload[2] != 0x29 || payload[3] != 0x10) return; // 0x1029 CG_CHAT
+
+    const int total = static_cast<int>(payload[0]) | (static_cast<int>(payload[1]) << 8);
+    if (total < 27 || total > len) return;
+    // [base 6][chatType 2][destName 18][message (Shift_JIS) + NUL]
+    const int messageBytes = total - 27;
+    if (messageBytes <= 0) return;
+
+    // テーブルがあれば復号して厳密に照合する
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const int idx = (encTableCurrent_ + attempt) & 1;
+        if (!encTableValid_[idx]) continue;
+
+        std::vector<uint8_t> plain(payload, payload + total);
+        for (int i = 6; i < total; ++i) {
+            plain[i] = static_cast<uint8_t>(plain[i] - encTable_[idx][(i - 6) % ENC_TABLE_SIZE]);
+        }
+
+        const uint16_t chatKind = static_cast<uint16_t>(plain[6]) | (static_cast<uint16_t>(plain[7]) << 8);
+        if (chatKind > 6) continue;
+        if (plain[total - 1] != 0) continue;
+
+        std::wstring message = SjisToWide(plain.data() + 26, messageBytes);
+        if (message.empty()) continue;
+
+        ChatType mapped;
+        switch (chatKind) {
+            case 0: mapped = ChatType::General; break;
+            case 1: mapped = ChatType::Party; break;
+            case 3: mapped = ChatType::Guild; break;
+            case 4: mapped = ChatType::All; break;
+            default: return; // ささやき送信等は対象外
+        }
+        pendingSelfChat_ = true;
+        pendingSelfChatExact_ = true;
+        pendingSelfChatType_ = mapped;
+        pendingSelfChatMessage_ = message;
+        pendingSelfChatBytes_ = messageBytes;
+        pendingSelfChatTime_ = std::chrono::steady_clock::now();
+        return;
+    }
+
+    // テーブル未取得（または復号失敗）時は、パケット長からメッセージ長を求めて照合する
+    pendingSelfChat_ = true;
+    pendingSelfChatExact_ = false;
+    pendingSelfChatType_ = ChatType::General;
+    pendingSelfChatMessage_.clear();
+    pendingSelfChatBytes_ = messageBytes;
+    pendingSelfChatTime_ = std::chrono::steady_clock::now();
+}
+
+void ChatPacketProcessor::CheckPendingSelfChat(const ChatMessage& msg) {
+    if (!pendingSelfChat_) return;
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - pendingSelfChatTime_).count();
+    if (elapsed > 1500) {
+        pendingSelfChat_ = false;
+        return;
+    }
+    if (msg.chatType == ChatType::WhisperRx || msg.chatType == ChatType::WhisperTx) return;
+
+    bool matched = false;
+    if (pendingSelfChatExact_) {
+        matched = (msg.chatType == pendingSelfChatType_ && msg.message == pendingSelfChatMessage_);
+    } else {
+        if (msg.message.empty() || msg.senderName.empty()) return;
+        const int sjisLen = WideCharToMultiByte(932, 0, msg.message.c_str(),
+            static_cast<int>(msg.message.size()), nullptr, 0, nullptr, nullptr);
+        matched = (sjisLen == pendingSelfChatBytes_);
+    }
+    if (!matched) return;
+
+    pendingSelfChat_ = false;
+    if (!msg.senderName.empty() && selfNameCallback_) {
+        selfNameCallback_(msg.senderName);
+    }
+}
+
+void ChatPacketProcessor::ProcessChatPackets(const uint8_t* payload, int len, bool isIncoming) {
     int idx = 0;
     while (true) {
         idx = FindSequence(payload, len, SubCommandMarker, 2, idx);
@@ -94,6 +226,7 @@ void ChatPacketProcessor::ProcessChatPackets(const uint8_t* payload, int len) {
                     msg.chatType = ChatType::ServerAll;
                     msg.senderName = result.playerName;
                     msg.message = result.message;
+                    if (isIncoming) CheckPendingSelfChat(msg);
                     if (callback_) callback_(msg);
                 }
                 idx += (result.consumed > 0) ? result.consumed : 1;
@@ -142,6 +275,7 @@ void ChatPacketProcessor::ProcessChatPackets(const uint8_t* payload, int len) {
                 msg.chatType = chatType;
                 msg.senderName = result.playerName;
                 msg.message = result.message;
+                if (isIncoming) CheckPendingSelfChat(msg);
                 if (callback_) callback_(msg);
             }
             idx += (result.consumed > 0) ? result.consumed : 1;

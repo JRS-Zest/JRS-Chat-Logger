@@ -19,6 +19,9 @@ add_executable(JRSChatCPP WIN32
     src/bell_processor.cpp
     src/chat_logger_service.cpp
     src/item_logger_service.cpp
+    src/tts_service.cpp
+    src/voicevox_client.cpp
+    src/voicevox_monitor.cpp
     src/process_monitor_service.cpp
     src/settings_dialog.cpp
     src/rate_roten_processor.cpp
@@ -43,7 +46,7 @@ if(MSVC)
     target_compile_options(JRSChatCPP PRIVATE /W4 /permissive- /utf-8)
 endif()
 
-target_link_libraries(JRSChatCPP PRIVATE comctl32 advapi32 user32 gdi32 shell32 ole32 oleaut32 winmm gdiplus iphlpapi ws2_32)
+target_link_libraries(JRSChatCPP PRIVATE comctl32 advapi32 user32 gdi32 shell32 ole32 oleaut32 winmm gdiplus iphlpapi ws2_32 sapi winhttp)
 
 # Boost.Regex (後読み・ Unicodeプロパティ対応)
 find_package(boost_regex CONFIG REQUIRED)

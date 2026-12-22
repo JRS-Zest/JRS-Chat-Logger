@@ -7,6 +7,7 @@
 #define IDR_SETTINGS_PNG  104
 #define IDR_HELP_PNG      105
 #define IDR_HELP_TXT      106
+#define IDR_VOICE_ICON    107
 
 // G員タブ
 #define IDC_GUILD_LIST    2140

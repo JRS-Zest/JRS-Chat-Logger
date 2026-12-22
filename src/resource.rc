@@ -1,6 +1,7 @@
 #include "resource.h"
 
 IDI_APPICON ICON "..\\resources\\2.ico"
+IDR_VOICE_ICON ICON "..\\resources\\voice_toggle.ico"
 
 IDR_ROTEN_START  RCDATA "..\\resources\\roten_start.bmp"
 IDR_ROTEN_CHECK  RCDATA "..\\resources\\roten_check.bmp"

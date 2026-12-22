@@ -110,6 +110,19 @@ void AppSettings::SetValue(const std::wstring& section, const std::wstring& key,
         else if (key == L"drop_dc_folder")               dropDcFolder = value;
         else if (key == L"sound_volume")                soundVolume = ParseFloat(value, 0.5f);
     }
+    else if (section == L"TTS") {
+        if (key == L"voice_enabled") voiceEnabled = ParseBool(value, false);
+        else if (key == L"read_general") ttsGeneral = ParseBool(value, true);
+        else if (key == L"read_party") ttsParty = ParseBool(value, true);
+        else if (key == L"read_guild") ttsGuild = ParseBool(value, true);
+        else if (key == L"read_all") ttsAll = ParseBool(value, true);
+        else if (key == L"read_serverall") ttsServerAll = ParseBool(value, true);
+        else if (key == L"read_whisper_rx") ttsWhisperRx = ParseBool(value, true);
+        else if (key == L"read_whisper_tx") ttsWhisperTx = ParseBool(value, true);
+        else if (key == L"engine") ttsEngine = (value == L"voicevox") ? 1 : 0;
+        else if (key == L"voicevox_url") { if (!value.empty()) voicevoxUrl = value; }
+        else if (key == L"voicevox_speaker") voicevoxSpeaker = ParseInt(value, 3);
+    }
     else if (section == L"Bell") {
         if (key == L"bell_last_utc") lastBellUtc = value;
     }
@@ -178,6 +191,21 @@ void AppSettings::Save() const {
     file << L"drop_notification_enabled = " << BoolToStr(dropNotificationEnabled) << L"\n";
     file << L"drop_dc_folder = " << dropDcFolder << L"\n";
     file << L"sound_volume = " << soundVolume << L"\n";
+    file << L"\n";
+
+    // TTS セクション
+    file << L"[TTS]\n";
+    file << L"voice_enabled = " << BoolToStr(voiceEnabled) << L"\n";
+    file << L"read_general = " << BoolToStr(ttsGeneral) << L"\n";
+    file << L"read_party = " << BoolToStr(ttsParty) << L"\n";
+    file << L"read_guild = " << BoolToStr(ttsGuild) << L"\n";
+    file << L"read_all = " << BoolToStr(ttsAll) << L"\n";
+    file << L"read_serverall = " << BoolToStr(ttsServerAll) << L"\n";
+    file << L"read_whisper_rx = " << BoolToStr(ttsWhisperRx) << L"\n";
+    file << L"read_whisper_tx = " << BoolToStr(ttsWhisperTx) << L"\n";
+    file << L"engine = " << (ttsEngine == 1 ? L"voicevox" : L"sapi") << L"\n";
+    file << L"voicevox_url = " << voicevoxUrl << L"\n";
+    file << L"voicevox_speaker = " << voicevoxSpeaker << L"\n";
     file << L"\n";
 
     // Log セクション

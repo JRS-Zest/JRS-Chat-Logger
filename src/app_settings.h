@@ -31,6 +31,19 @@ public:
     std::wstring dropDcFolder = L"Ultimate";
     float soundVolume = 0.5f;
 
+    // --- TTS設定 (SAPI5 / VOICEVOX) ---
+    bool voiceEnabled = false;
+    bool ttsGeneral = true;
+    bool ttsParty = true;
+    bool ttsGuild = true;
+    bool ttsAll = true;
+    bool ttsServerAll = true;
+    bool ttsWhisperRx = true;
+    bool ttsWhisperTx = true;
+    int ttsEngine = 0;  // 0: SAPI5, 1: VOICEVOX
+    std::wstring voicevoxUrl = L"http://127.0.0.1:50021";
+    int voicevoxSpeaker = 3;
+
     // --- Bell設定 ---
     std::wstring lastBellUtc; // ISO8601文字列 (空 = なし)
 

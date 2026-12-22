@@ -18,13 +18,18 @@ struct ChatMessage {
 class ChatPacketProcessor {
 public:
     using ChatCallback = std::function<void(const ChatMessage&)>;
+    using SelfNameCallback = std::function<void(const std::wstring&)>;
 
     void SetCallback(ChatCallback cb) { callback_ = std::move(cb); }
+    void SetSelfNameCallback(SelfNameCallback cb) { selfNameCallback_ = std::move(cb); }
     void ProcessPacket(const uint8_t* payload, int payloadLen, int dstPort, bool isIncoming);
 
 private:
-    void ProcessChatPackets(const uint8_t* payload, int len);
+    void ProcessChatPackets(const uint8_t* payload, int len, bool isIncoming);
     void ProcessWhisperTxPacket(const uint8_t* payload, int len);
+    void ProcessServerEncryptTable(const uint8_t* payload, int len);
+    void ProcessClientChatSend(const uint8_t* payload, int len);
+    void CheckPendingSelfChat(const ChatMessage& msg);
 
     struct ParseResult {
         std::wstring playerName;
@@ -41,6 +46,21 @@ private:
     void CleanupCache();
 
     ChatCallback callback_;
+    SelfNameCallback selfNameCallback_;
+
+    // サーバーから送られるクライアント→サーバーパケット暗号用テーブル (93バイト×2)
+    static constexpr int ENC_TABLE_SIZE = 93;
+    uint8_t encTable_[2][ENC_TABLE_SIZE] = {};
+    bool encTableValid_[2] = {};
+    int encTableCurrent_ = 0;
+
+    // 自分のチャット送信 (0x1029) とサーバーからのエコーを照合するための保留情報
+    bool pendingSelfChat_ = false;
+    bool pendingSelfChatExact_ = false;
+    ChatType pendingSelfChatType_ = ChatType::General;
+    std::wstring pendingSelfChatMessage_;
+    int pendingSelfChatBytes_ = 0;
+    std::chrono::steady_clock::time_point pendingSelfChatTime_{};
 
     // 重複チェックキャッシュ
     struct CacheEntry {

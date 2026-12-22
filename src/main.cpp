@@ -47,6 +47,7 @@
 #include "wanted_regex_service.h"
 #include "item_packet_processor.h"
 #include "sound_notification_service.h"
+#include "tts_service.h"
 #include "bell_processor.h"
 #include "chat_logger_service.h"
 #include "item_logger_service.h"
@@ -83,6 +84,7 @@ static const int MAX_RECENT_ITEMS = 10000;
 #define IDC_BTN_SCREEN   1005
 #define IDC_BTN_SETTINGS 1006
 #define IDC_BTN_MAXV     1007
+#define IDC_BTN_VOICE    1008
 #define IDC_UNSEEN       2001
 #define IDC_BELL         2002
 #define IDC_NOTEBOOK     2010
@@ -144,6 +146,7 @@ static const int MAX_RECENT_ITEMS = 10000;
 #define WM_DROP_ITEM    (WM_APP + 16)  // lParam = DropItemInfo*
 #define WM_EQUIP_DATA   (WM_APP + 17)  // lParam = EquipmentData*
 #define WM_GUILD_MEMBER (WM_APP + 18)  // lParam = GuildMemberResult*
+#define WM_VOICEVOX_STATE (WM_APP + 19)  // wParam = TtsService::VoiceVoxState
 
 // ───────────────────────── グローバルHWND ─────────────────────────
 static HWND g_hwndMain   = nullptr;
@@ -156,6 +159,7 @@ static HWND g_hBtnDC     = nullptr;
 static HWND g_hBtnScreen = nullptr;
 static HWND g_hBtnSettings = nullptr;
 static HWND g_hBtnMaxV   = nullptr;
+static HWND g_hBtnVoice  = nullptr;
 static HWND g_hUnseenLabel = nullptr;
 static HWND g_hBellLabel   = nullptr;
 static HWND g_hLatestLabel = nullptr;   // ステータスバー（最新チャット表示）
@@ -214,6 +218,11 @@ static HFONT g_uiFont     = nullptr;
 static HFONT g_uiFontBold = nullptr;
 static HFONT g_logFont    = nullptr;
 static Gdiplus::Bitmap* g_settingsBitmap = nullptr;
+static Gdiplus::Bitmap* g_voiceBitmap = nullptr;
+static bool g_voiceEnabled = false;
+static bool g_settingsDialogOpen = false;
+static bool g_voicevoxUnavailableNotified = false;
+static int g_lastTtsEngine = -1;
 
 static std::atomic<bool> g_running{false};
 static std::atomic<bool> g_bellActive{false};
@@ -338,6 +347,7 @@ static std::unique_ptr<WantedRegexService>       g_wantedRegex;
 static std::unique_ptr<ChatPacketProcessor>      g_chatProcessor;
 static std::unique_ptr<ItemPacketProcessor>      g_itemProcessor;
 static std::unique_ptr<SoundNotificationService> g_soundService;
+static std::unique_ptr<TtsService>               g_ttsService;
 static std::unique_ptr<BellProcessor>            g_bellProcessor;
 static std::unique_ptr<ChatLoggerService>        g_chatLogger;
 static std::unique_ptr<ItemLoggerService>        g_itemLogger;
@@ -995,6 +1005,7 @@ static void LayoutToolbar(HWND /*hwnd*/, int clientWidth) {
     // 右端ボタン群（右寄せ）
     int rx = clientWidth - 4;
     if (g_hBtnSettings) { rx -= 30; MoveWindow(g_hBtnSettings, rx, 3, 30, TOOLBAR_BTN_HEIGHT, FALSE); }
+    if (g_hBtnVoice)    { rx -= 32; MoveWindow(g_hBtnVoice,    rx, 3, 30, TOOLBAR_BTN_HEIGHT, FALSE); }
     if (g_hBtnMaxV)     { rx -= 32; MoveWindow(g_hBtnMaxV,     rx, 3, 30, TOOLBAR_BTN_HEIGHT, FALSE); }
     if (g_hBtnScreen)   { rx -= 32; MoveWindow(g_hBtnScreen,   rx, 3, 30, TOOLBAR_BTN_HEIGHT, FALSE); }
     if (g_hBtnDC)       { rx -= 32; MoveWindow(g_hBtnDC,       rx, 3, 30, TOOLBAR_BTN_HEIGHT, FALSE); }
@@ -1226,6 +1237,14 @@ static void InitializeServices() {
     // SoundNotificationService
     g_soundService = std::make_unique<SoundNotificationService>();
 
+    // TtsService
+    g_ttsService = std::make_unique<TtsService>();
+    g_ttsService->SetVoiceVoxStateCallback([](TtsService::VoiceVoxState state) {
+        if (!g_hwndMain) return;
+        PostMessage(g_hwndMain, WM_VOICEVOX_STATE, static_cast<WPARAM>(state), 0);
+    });
+    g_ttsService->Start();
+
     // ChatLoggerService
     g_chatLogger = std::make_unique<ChatLoggerService>(g_settings->maxLinesPerFile);
 
@@ -1292,6 +1311,9 @@ static void WireCallbacks() {
         if (!g_hwndMain) return;
         auto* m = new ChatMessage(msg);
         PostMessage(g_hwndMain, WM_CHAT_MSG, 0, (LPARAM)m);
+    });
+    g_chatProcessor->SetSelfNameCallback([](const std::wstring& name) {
+        if (g_ttsService) g_ttsService->SetSelfName(name);
     });
 
     // ItemPacketProcessor → UI + Logger
@@ -1405,6 +1427,31 @@ static void SyncSoundSettings() {
     g_soundService->isBellSoundEnabled        = g_settings->bellNotificationEnabled;
     g_soundService->isDropSoundEnabled          = g_settings->dropNotificationEnabled;
     g_soundService->volume = g_settings->soundVolume;
+}
+
+static void SyncTtsSettings() {
+    if (!g_ttsService || !g_settings) return;
+
+    std::set<ChatType> types;
+    if (g_settings->ttsGeneral) types.insert(ChatType::General);
+    if (g_settings->ttsParty) types.insert(ChatType::Party);
+    if (g_settings->ttsGuild) types.insert(ChatType::Guild);
+    if (g_settings->ttsAll) types.insert(ChatType::All);
+    if (g_settings->ttsServerAll) types.insert(ChatType::ServerAll);
+    if (g_settings->ttsWhisperRx) types.insert(ChatType::WhisperRx);
+    if (g_settings->ttsWhisperTx) types.insert(ChatType::WhisperTx);
+
+    g_ttsService->SetSelectedTypes(types);
+    if (g_settings->ttsEngine != g_lastTtsEngine) {
+        g_lastTtsEngine = g_settings->ttsEngine;
+        g_voicevoxUnavailableNotified = false;
+    }
+    g_ttsService->SetEngine(g_settings->ttsEngine == 1
+        ? TtsService::Engine::VoiceVox
+        : TtsService::Engine::Sapi);
+    g_ttsService->SetVoiceVoxConfig(g_settings->voicevoxUrl, g_settings->voicevoxSpeaker);
+    g_voiceEnabled = g_settings->voiceEnabled;
+    g_ttsService->SetEnabled(g_voiceEnabled);
 }
 
 // パケット受信ハンドラ（キャプチャスレッドから呼ばれる）
@@ -1599,7 +1646,7 @@ static void LoadItemDataAsync() {
 
 // 設定ダイアログ表示
 static void ShowSettingsDialog(HWND hwndParent) {
-    if (!g_settings || !g_processMonitor || !g_soundService) return;
+    if (!g_settings || !g_processMonitor || !g_soundService || !g_ttsService) return;
 
     auto previousSelected = g_selectedTabs;
 
@@ -1607,14 +1654,18 @@ static void ShowSettingsDialog(HWND hwndParent) {
         *g_settings,
         *g_processMonitor,
         *g_soundService,
+        *g_ttsService,
         [](const std::wstring& msg) { if (g_hwndMain) PostSystemLog(g_hwndMain, msg); },
         g_masterTabOrder,
         g_selectedTabs
     );
+    g_settingsDialogOpen = true;
     dlg.Show(hwndParent);
+    g_settingsDialogOpen = false;
 
     // サウンド設定再同期
     SyncSoundSettings();
+    SyncTtsSettings();
 
     // タブ設定変更チェック
     auto newSelected = dlg.GetSelectedTabs();
@@ -1743,12 +1794,13 @@ static LRESULT CALLBACK FramedStatic_SubclassProc(HWND hwnd, UINT msg, WPARAM wP
 // ───────────────────────── ToolTip ヘルパー ─────────────────────────
 static void AddToolTip(HWND hToolTip, HWND hCtrl, const wchar_t* text) {
     TOOLINFOW ti{};
-    ti.cbSize = sizeof(ti);
-    ti.uFlags = TTF_SUBCLASS | TTF_IDISHWND;
+    ti.cbSize = TTTOOLINFOW_V2_SIZE;
+    ti.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
     ti.hwnd = GetParent(hCtrl);
     ti.uId = (UINT_PTR)hCtrl;
+    ti.hinst = GetModuleHandleW(nullptr);
     ti.lpszText = const_cast<wchar_t*>(text);
-    SendMessage(hToolTip, TTM_ADDTOOL, 0, (LPARAM)&ti);
+    SendMessageW(hToolTip, TTM_ADDTOOLW, 0, (LPARAM)&ti);
 }
 
 // ───────────────────────── WndProc ─────────────────────────
@@ -1838,6 +1890,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
             0, 0, 30, TOOLBAR_BTN_HEIGHT, hwnd, (HMENU)IDC_BTN_MAXV, nullptr, nullptr);
 
+        // Voiceボタン（音声読み上げ ON/OFF）
+        g_hBtnVoice = CreateWindowExW(0, L"BUTTON", L"",
+            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+            0, 0, 30, TOOLBAR_BTN_HEIGHT, hwnd, (HMENU)IDC_BTN_VOICE, nullptr, nullptr);
+
         // 設定ボタン（歯車アイコンまたはテキスト）
         g_hBtnSettings = CreateWindowExW(0, L"BUTTON", L"⚙",
             WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
@@ -1871,14 +1928,25 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
         }
 
+        // Voiceボタンアイコン読み込み
+        {
+            HICON hVoiceIcon = (HICON)LoadImageW(GetModuleHandleW(nullptr),
+                MAKEINTRESOURCEW(IDR_VOICE_ICON), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR);
+            if (hVoiceIcon) {
+                g_voiceBitmap = Gdiplus::Bitmap::FromHICON(hVoiceIcon);
+                DestroyIcon(hVoiceIcon);
+            }
+        }
+
         // ToolTip
         g_hToolTip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
             WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP,
             0, 0, 0, 0, hwnd, nullptr, nullptr, nullptr);
         AddToolTip(g_hToolTip, g_hBtnDC, L"ドロップクリーン設定");
-        AddToolTip(g_hToolTip, g_hBtnScreen, L"画面サイズ変更");
-        AddToolTip(g_hToolTip, g_hBtnMaxV, L"アプリ縦長表示");
-        AddToolTip(g_hToolTip, g_hBtnSettings, L"設定");
+        AddToolTip(g_hToolTip, g_hBtnScreen, L"RS画面サイズ指定起動");
+        AddToolTip(g_hToolTip, g_hBtnMaxV, L"チャット表示欄の縦拡大");
+        AddToolTip(g_hToolTip, g_hBtnVoice, L"音声読み上げオンオフ(トグル)");
+        AddToolTip(g_hToolTip, g_hBtnSettings, L"アプリ設定を開く");
 
         // ───── タブコントロール ─────
         g_hNotebook = CreateWindowExW(0, WC_TABCONTROLW, nullptr,
@@ -2323,6 +2391,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         // サウンド設定同期
         SyncSoundSettings();
 
+        // TTS設定同期
+        SyncTtsSettings();
+        if (g_settings && g_settings->ttsEngine == 1 && g_ttsService) {
+            g_ttsService->RequestVoiceVoxCheck();
+        }
+
         // サウンド非同期読み込み開始
         if (g_soundService) g_soundService->StartBackgroundLoad();
 
@@ -2527,7 +2601,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_GETMINMAXINFO:
     {
         MINMAXINFO* mmi = (MINMAXINFO*)lParam;
-        mmi->ptMinTrackSize.x = 400;
+        mmi->ptMinTrackSize.x = 432;
         mmi->ptMinTrackSize.y = 300;
         return 0;
     }
@@ -2553,6 +2627,15 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             break;
         case IDC_BTN_START:
             StartCapture();
+            break;
+        case IDC_BTN_VOICE:
+            g_voiceEnabled = !g_voiceEnabled;
+            if (g_settings) {
+                g_settings->voiceEnabled = g_voiceEnabled;
+                g_settings->Save();
+            }
+            if (g_ttsService) g_ttsService->SetEnabled(g_voiceEnabled);
+            if (g_hBtnVoice) InvalidateRect(g_hBtnVoice, nullptr, TRUE);
             break;
         case IDC_BTN_SETTINGS:
             ShowSettingsDialog(hwnd);
@@ -2821,6 +2904,33 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_NOTIFY:
     {
         NMHDR* nm = (NMHDR*)lParam;
+
+        // ツールチップはボタンの上に表示する
+        if (nm->hwndFrom == g_hToolTip && nm->code == TTN_SHOW) {
+            TOOLINFOW ti{};
+            ti.cbSize = TTTOOLINFOW_V2_SIZE;
+            if (SendMessageW(g_hToolTip, TTM_GETCURRENTTOOLW, 0, (LPARAM)&ti) && ti.uId) {
+                RECT rcTool{}, rcTip{};
+                if (GetWindowRect(reinterpret_cast<HWND>(ti.uId), &rcTool) &&
+                    GetWindowRect(g_hToolTip, &rcTip)) {
+                    int tipW = rcTip.right - rcTip.left;
+                    int tipH = rcTip.bottom - rcTip.top;
+                    int x = rcTool.left + ((rcTool.right - rcTool.left) - tipW) / 2;
+                    int y = rcTool.top - tipH - 4;
+                    MONITORINFO mi{};
+                    mi.cbSize = sizeof(mi);
+                    if (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi)) {
+                        if (x < mi.rcWork.left) x = mi.rcWork.left;
+                        if (x + tipW > mi.rcWork.right) x = mi.rcWork.right - tipW;
+                        if (y < mi.rcWork.top) y = rcTool.bottom + 4;
+                    }
+                    SetWindowPos(g_hToolTip, HWND_TOPMOST, x, y, 0, 0,
+                                 SWP_NOSIZE | SWP_NOACTIVATE);
+                    return TRUE;
+                }
+            }
+            return FALSE;
+        }
 
         // タブ切り替え
         if (nm->hwndFrom == g_hNotebook && nm->code == TCN_SELCHANGE) {
@@ -3206,6 +3316,46 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             return TRUE;
         }
 
+        if (dis->CtlID == IDC_BTN_VOICE) {
+            HDC hdc = dis->hDC;
+            RECT rc = dis->rcItem;
+            HBRUSH bgBrush = CreateSolidBrush(GetSysColor(COLOR_BTNFACE));
+            FillRect(hdc, &rc, bgBrush);
+            DeleteObject(bgBrush);
+
+            if (g_voiceBitmap) {
+                Gdiplus::Graphics graphics(hdc);
+                graphics.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+                int imgSize = 20;
+                int ix = rc.left + (rc.right - rc.left - imgSize) / 2;
+                int iy = rc.top + (rc.bottom - rc.top - imgSize) / 2;
+
+                Gdiplus::ImageAttributes attrs;
+                const Gdiplus::ImageAttributes* attrsPtr = nullptr;
+                if (!g_voiceEnabled) {
+                    Gdiplus::ColorMatrix cm = {};
+                    cm.m[0][0] = 0.299f; cm.m[0][1] = 0.299f; cm.m[0][2] = 0.299f;
+                    cm.m[1][0] = 0.587f; cm.m[1][1] = 0.587f; cm.m[1][2] = 0.587f;
+                    cm.m[2][0] = 0.114f; cm.m[2][1] = 0.114f; cm.m[2][2] = 0.114f;
+                    cm.m[3][3] = 0.45f;
+                    cm.m[4][4] = 1.0f;
+                    attrs.SetColorMatrix(&cm, Gdiplus::ColorMatrixFlagsDefault,
+                                         Gdiplus::ColorAdjustTypeBitmap);
+                    attrsPtr = &attrs;
+                }
+                graphics.DrawImage(g_voiceBitmap,
+                    Gdiplus::Rect(ix, iy, imgSize, imgSize),
+                    0, 0, (INT)g_voiceBitmap->GetWidth(), (INT)g_voiceBitmap->GetHeight(),
+                    Gdiplus::UnitPixel, attrsPtr);
+            } else {
+                if (g_uiFont) SelectObject(hdc, g_uiFont);
+                SetBkMode(hdc, TRANSPARENT);
+                SetTextColor(hdc, g_voiceEnabled ? RGB(30, 30, 30) : RGB(160, 160, 160));
+                DrawTextW(hdc, L"V", -1, &rc, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+            }
+            return TRUE;
+        }
+
         bool isToolbarBtn = (dis->CtlID == IDC_BTN_STOP || dis->CtlID == IDC_BTN_START ||
             dis->CtlID == IDC_BTN_DC || dis->CtlID == IDC_BTN_SCREEN ||
             dis->CtlID == IDC_BTN_MAXV);
@@ -3373,6 +3523,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             if (g_chatLogger) g_chatLogger->Log(*chatMsg);
             // UI 表示
             AddChatLogToUI(*chatMsg);
+            // 音声読み上げ
+            if (g_ttsService) g_ttsService->Enqueue(*chatMsg);
             delete chatMsg;
         }
         return 0;
@@ -3755,6 +3907,21 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         return 0;
     }
 
+    case WM_VOICEVOX_STATE:
+    {
+        auto state = static_cast<TtsService::VoiceVoxState>(wParam);
+        if (state == TtsService::VoiceVoxState::Available) {
+            g_voicevoxUnavailableNotified = false;
+        } else if (state == TtsService::VoiceVoxState::Unavailable) {
+            if (g_settings && g_settings->ttsEngine == 1 &&
+                !g_settingsDialogOpen && !g_voicevoxUnavailableNotified) {
+                g_voicevoxUnavailableNotified = true;
+                PostSystemLog(hwnd, L"VOICEVOXに接続できないためSAPI5で読み上げます");
+            }
+        }
+        return 0;
+    }
+
     case WM_APP + 11:
     {
         // BellProcessor パケット（UIスレッドで処理）
@@ -3806,6 +3973,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         // キャプチャ停止
         if (g_captureService) g_captureService->Stop();
 
+        // TTS停止
+        if (g_ttsService) g_ttsService->Shutdown();
+
         // サービス停止
         if (g_soundService)  g_soundService->Shutdown();
         if (g_processMonitor) g_processMonitor->StopMonitoring();
@@ -3827,6 +3997,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         g_dropProcessor.reset();
         g_dcManager.reset();
         g_captureService.reset();
+        g_ttsService.reset();
         g_soundService.reset();
         g_processMonitor.reset();
         g_chatLogger.reset();
@@ -3839,6 +4010,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
         if (g_helpBitmap) { delete g_helpBitmap; g_helpBitmap = nullptr; }
         if (g_settingsBitmap) { delete g_settingsBitmap; g_settingsBitmap = nullptr; }
+        if (g_voiceBitmap) { delete g_voiceBitmap; g_voiceBitmap = nullptr; }
         if (g_uiFont) { DeleteObject(g_uiFont); g_uiFont = nullptr; }
         if (g_uiFontBold) { DeleteObject(g_uiFontBold); g_uiFontBold = nullptr; }
         if (g_logFont) { DeleteObject(g_logFont); g_logFont = nullptr; }
